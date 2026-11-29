@@ -31,6 +31,11 @@ on:
         required: false
         type: boolean
         default: true
+      extra_smoke_paths:
+        description: "部署後額外驗證 HTTP 200 的路徑清單（換行或逗號分隔）"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -41,25 +46,42 @@ jobs:
     name: WIF Keyless Deploy & Live Header Verification
     runs-on: ubuntu-latest
     timeout-minutes: 12
+    concurrency:
+      group: cloudrun-wif-${{ inputs.service_name }}
+      cancel-in-progress: false
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Guard — Require main Branch & WIF OIDC Variables (Fail-Closed)
+        env:
+          WIF_PROVIDER: ${{ vars.GCP_WIF_PROVIDER }}
+          SA_EMAIL: ${{ vars.GCP_SA_EMAIL }}
+          PROJ_ID: ${{ vars.GCP_PROJECT_ID }}
+        run: |
+          if [[ "${GITHUB_REF}" != "refs/heads/main" ]]; then
+            echo "::error::Keyless WIF Cloud Run deployment is restricted to refs/heads/main (got ${GITHUB_REF})."
+            exit 1
+          fi
+          if [[ -z "${WIF_PROVIDER}" || -z "${SA_EMAIL}" || -z "${PROJ_ID}" ]]; then
+            echo "::error::Missing required GitHub Actions repository variables: GCP_WIF_PROVIDER, GCP_SA_EMAIL, or GCP_PROJECT_ID."
+            exit 1
+          fi
 
       - name: Authenticate to Google Cloud via Keyless OIDC (WIF)
-        if: ${{ vars.GCP_WIF_PROVIDER != '' && vars.GCP_SA_EMAIL != '' && vars.GCP_PROJECT_ID != '' }}
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
         with:
           workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
           service_account: ${{ vars.GCP_SA_EMAIL }}
 
       - name: Set up Google Cloud SDK
-        if: ${{ vars.GCP_WIF_PROVIDER != '' && vars.GCP_SA_EMAIL != '' && vars.GCP_PROJECT_ID != '' }}
         uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
         with:
           project_id: ${{ vars.GCP_PROJECT_ID }}
 
       - name: Deploy to Cloud Run with Least-Privilege SA & MaxScale Cap
-        if: ${{ vars.GCP_WIF_PROVIDER != '' && vars.GCP_SA_EMAIL != '' && vars.GCP_PROJECT_ID != '' }}
         env:
           SVC_NAME: ${{ inputs.service_name }}
           SVC_REGION: ${{ inputs.region }}
@@ -76,17 +98,22 @@ jobs:
             --allow-unauthenticated \
             --quiet
 
-      - name: Stage 5 — Post-Deploy Live Security Headers & /server.py Block Check
+      - name: Stage 5 — Post-Deploy Live Security Headers & Smoke Check
         if: ${{ inputs.live_domain_url != '' }}
         env:
           LIVE_URL: ${{ inputs.live_domain_url }}
           CHK_HDRS: ${{ inputs.check_public_headers && '1' || '0' }}
+          EXTRA_SMOKE: ${{ inputs.extra_smoke_paths }}
+          SVC_NAME: ${{ inputs.service_name }}
+          SVC_REGION: ${{ inputs.region }}
         run: |
           python3 - <<'PY'
-          import os, sys, urllib.request, urllib.error
+          import os, re, sys, urllib.request, urllib.error
 
           base = os.environ["LIVE_URL"].rstrip("/")
           chk_hdrs = os.environ["CHK_HDRS"] == "1"
+          extra_raw = os.environ.get("EXTRA_SMOKE", "")
+          extra_paths = [p.strip() for p in re.split(r"[\r\n,]+", extra_raw) if p.strip()]
           ua = {"User-Agent": "PurpleMaple-PostDeploySecAudit/1.0"}
 
           req = urllib.request.Request(base + "/", headers=ua)
@@ -100,6 +127,18 @@ jobs:
                   if hdrs.get("x-content-type-options", "").lower() != "nosniff":
                       sys.exit(f"Missing X-Content-Type-Options: nosniff on {base}/")
 
+          for sp in extra_paths:
+              path = sp if sp.startswith("/") else "/" + sp
+              sreq = urllib.request.Request(base + path, headers=ua)
+              with urllib.request.urlopen(sreq, timeout=20) as sresp:
+                  body = sresp.read(4096)
+                  if sresp.status != 200 or not body:
+                      sys.exit(f"Expected non-empty HTTP 200 on {base}{path}, got {sresp.status} ({len(body)} bytes)")
+                  ct = sresp.headers.get("Content-Type", "").lower()
+                  if path.endswith(".mp3") and "audio/mpeg" not in ct:
+                      sys.exit(f"Expected audio/mpeg on {base}{path}, got {ct!r}")
+                  print(f"  [200 OK] {base}{path} ({ct})")
+
           for p in ("/server.py", "/.env", "/Dockerfile"):
               breq = urllib.request.Request(base + p, headers=ua)
               try:
@@ -108,5 +147,13 @@ jobs:
               except urllib.error.HTTPError as e:
                   if e.code not in (401, 403, 404):
                       sys.exit(f"Unexpected status {e.code} on {base}{p}")
-          print(f"[POST-DEPLOY PASS] {base}: HTTP 200 + HSTS/nosniff + sensitive files blocked.")
+          print(f"[POST-DEPLOY PASS] {base}: HTTP 200 + {len(extra_paths)} extra smoke paths + HSTS/nosniff + sensitive files blocked.")
+
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              with open(summary, "a", encoding="utf-8") as fh:
+                  fh.write(f"### Keyless WIF Cloud Run Deploy Passed (`{os.environ['SVC_NAME']}` / `{os.environ['SVC_REGION']}`)\n\n")
+                  fh.write(f"- Live URL: `{base}`\n")
+                  fh.write(f"- Extra smoke paths verified: `{len(extra_paths)}`\n")
+                  fh.write(f"- Sensitive paths blocked: `/server.py`, `/.env`, `/Dockerfile`\n")
           PY
