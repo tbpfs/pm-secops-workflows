@@ -164,6 +164,62 @@ class TestSecOpsGate(unittest.TestCase):
         errs_cfk = pm_secops_gate.scan_repository(self.tmpdir)
         self.assertTrue(any("機密外洩攔截" in e and "leak.py" in e for e in errs_cfk))
 
+    def test_public_web_blocks_private_cloudrun_flag(self) -> None:
+        wf_dir = self.tmpdir / ".github" / "workflows"
+        wf_dir.mkdir(parents=True)
+        for req_f in ("robots.txt", "sitemap.xml", "llms.txt", "ads.txt"):
+            (self.tmpdir / req_f).write_text("ok\n", encoding="utf-8")
+
+        bad_deploy = (
+            "name: Deploy\n"
+            "on: workflow_dispatch\n"
+            "permissions:\n"
+            "  contents: read\n"
+            "  id-token: write\n"
+            "jobs:\n"
+            "  deploy:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - run: |\n"
+            "          # deploy service\n"
+            "          echo gcloud run deploy svc --no-allow-unauthenticated\n"
+        )
+        (wf_dir / "deploy.yml").write_text(bad_deploy, encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=self.tmpdir, check=True)
+
+        # Public-web repos must reject --no-allow-unauthenticated
+        errs_pub = pm_secops_gate.scan_repository(self.tmpdir, public_web_gate=True)
+        self.assertTrue(any("公開站存取守衛" in e for e in errs_pub), f"Expected guard error, got: {errs_pub}")
+
+        # Private backend repos (public_web_gate=False) allow --no-allow-unauthenticated
+        self.assertEqual(pm_secops_gate.scan_repository(self.tmpdir, public_web_gate=False), [])
+
+        # Passing with --allow-unauthenticated
+        (wf_dir / "deploy.yml").write_text(
+            bad_deploy.replace("--no-allow-unauthenticated", "--allow-unauthenticated"),
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "."], cwd=self.tmpdir, check=True)
+        self.assertEqual(pm_secops_gate.scan_repository(self.tmpdir, public_web_gate=True), [])
+
+        # Passing with reusable-cloudrun-wif.yml@main
+        (wf_dir / "deploy.yml").write_text(
+            "name: Deploy\n"
+            "on: workflow_dispatch\n"
+            "permissions:\n"
+            "  contents: read\n"
+            "  id-token: write\n"
+            "jobs:\n"
+            "  deploy:\n"
+            "    uses: tbpfs/pm-secops-workflows/.github/workflows/reusable-cloudrun-wif.yml@main\n"
+            "    with:\n"
+            "      service_name: svc\n"
+            "      runtime_service_account: sa@example.iam.gserviceaccount.com\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "."], cwd=self.tmpdir, check=True)
+        self.assertEqual(pm_secops_gate.scan_repository(self.tmpdir, public_web_gate=True), [])
+
 
 if __name__ == "__main__":
     unittest.main()

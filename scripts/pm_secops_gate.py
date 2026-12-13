@@ -184,7 +184,7 @@ def list_tracked_files(repo_dir: Path) -> list[str]:
     return [p.decode("utf-8", errors="replace") for p in res.stdout.split(b"\0") if p]
 
 
-def audit_workflows(repo_dir: Path) -> list[str]:
+def audit_workflows(repo_dir: Path, public_web_gate: bool = False) -> list[str]:
     warnings_or_errors: list[str] = []
     wf_dir = repo_dir / ".github" / "workflows"
     if not wf_dir.is_dir():
@@ -207,6 +207,14 @@ def audit_workflows(repo_dir: Path) -> list[str]:
             if has_unsafe_run_expression(script_line):
                 warnings_or_errors.append(
                     f"[Workflow 注入風險] {rel}:{line_no}: run: 區段不得直接內插不可信運算式，請改透過 env: 傳遞"
+                )
+            if (
+                public_web_gate
+                and not script_line.lstrip().startswith("#")
+                and "--no-allow-unauthenticated" in script_line
+            ):
+                warnings_or_errors.append(
+                    f"[公開站存取守衛] {rel}:{line_no}: 公開站 Workflow 禁止使用 --no-allow-unauthenticated（會將正式站鎖成 HTTP 403），請改用 reusable-cloudrun-wif.yml 或 --allow-unauthenticated"
                 )
     return warnings_or_errors
 
@@ -253,7 +261,7 @@ def scan_repository(
                 if m_p:
                     errors.append(f"[路徑外洩攔截] {norm} 含有內部開發路徑 `{m_p.group(0)}`")
 
-    errors.extend(audit_workflows(repo_dir))
+    errors.extend(audit_workflows(repo_dir, public_web_gate=public_web_gate))
 
     if public_web_gate:
         roots = [
