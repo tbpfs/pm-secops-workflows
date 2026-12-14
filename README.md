@@ -37,3 +37,9 @@ jobs:
       public_web_gate: true
       test_command: "python3 -m unittest discover -s tests -v"
 ```
+
+
+## 線上實戰架構與排雷紀錄
+
+- **[單人全端 CI/CD 與自動化測試工程筆記](https://ai-purplemaple.com/build-in-public.html)** — 全生態驗證閘門與 4 個實戰踩雷復盤
+- **[Cloud Run 建置包瘦身與 Cloudflare 邊緣快取排雷實錄](https://ai-purplemaple.com/articles/cloud-run-dockerignore-cloudflare-caching.html)** — `.dockerignore` 體積控管、`server.py` 敏感路徑 404 封鎖與 `*.run.app` 301 收斂實測
